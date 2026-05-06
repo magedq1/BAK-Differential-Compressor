@@ -39,9 +39,20 @@ class BakCompressorApp:
         ttk.Entry(tab, textvariable=self.out_dir).grid(row=1, column=1, sticky='ew', padx=5, pady=5)
         ttk.Button(tab, text="تصفح", command=lambda: self.browse_dir(self.out_dir)).grid(row=1, column=2, padx=5, pady=5)
 
-        # Checkbox
+        # Checkbox and Custom Settings
+        settings_frame = ttk.Frame(tab)
+        settings_frame.grid(row=2, column=0, columnspan=3, sticky='w', padx=5, pady=5)
+        
         self.compress_refs = tk.BooleanVar(value=True)
-        ttk.Checkbutton(tab, text="ضغط النسخ المرجعية (Reference Compression)", variable=self.compress_refs).grid(row=2, column=0, columnspan=2, sticky='w', padx=5, pady=5)
+        ttk.Checkbutton(settings_frame, text="ضغط النسخ المرجعية", variable=self.compress_refs).pack(side='left', padx=5)
+
+        ttk.Label(settings_frame, text="امتداد الملفات:").pack(side='left', padx=5)
+        self.file_ext_var = tk.StringVar(value=".bak")
+        ttk.Entry(settings_frame, textvariable=self.file_ext_var, width=10).pack(side='left', padx=5)
+
+        ttk.Label(settings_frame, text="الحجم الأقصى (MB):").pack(side='left', padx=5)
+        self.max_size_var = tk.StringVar(value="5")
+        ttk.Entry(settings_frame, textvariable=self.max_size_var, width=10).pack(side='left', padx=5)
 
         # Progress
         self.progress_var = tk.DoubleVar()
@@ -118,19 +129,34 @@ class BakCompressorApp:
             filename = os.path.basename(path)
             if filename.startswith("ref"):
                 ref_part = filename.split('-')[0] # e.g. ref001
-                dir_path = os.path.dirname(path)
+                dir_path = os.path.dirname(os.path.abspath(path))
                 
-                # Check for ref001.bak, ref001.zip, or ref000-ref001.hdiff
-                possible_refs = [
+                # Check for ref001.bak, ref001.zip, or any hdiff that produces ref001
+                # like ref000-ref001.hdiff
+                possible_patterns = [
                     f"{ref_part}.bak",
                     f"{ref_part}.zip",
                 ]
-                # Also check if it's a chained ref like ref001-ref002.hdiff
-                for pr in possible_refs:
+                
+                found = False
+                # First check direct bak/zip
+                for pr in possible_patterns:
                     p = os.path.join(dir_path, pr)
                     if os.path.exists(p):
                         self.ref_file.set(p)
+                        found = True
                         break
+                
+                if not found:
+                    # Check for chained refs like refXXX-ref001.hdiff
+                    for f in os.listdir(dir_path):
+                        if f.endswith(f"-{ref_part}.hdiff") or (f.startswith(f"{ref_part}-") and f.endswith(".hdiff")):
+                            # If the patch is ref001-file.bak.hdiff, we need something that IS ref001
+                            # So we look for a file that produces ref001 or IS ref001
+                            if f.endswith(f"-{ref_part}.hdiff"):
+                                self.ref_file.set(os.path.join(dir_path, f))
+                                found = True
+                                break
 
     def stop_process(self):
         self.stop_requested = True
@@ -147,95 +173,124 @@ class BakCompressorApp:
         self.process_thread = threading.Thread(target=self.compress_worker)
         self.process_thread.start()
 
+    def get_exe_path(self, exe_name):
+        path = shutil.which(exe_name)
+        if not path:
+            for p in [exe_name, f"./{exe_name}"]:
+                if os.path.exists(p):
+                    path = os.path.abspath(p)
+                    break
+        return path
+
     def compress_worker(self):
         try:
             # Check for hdiffz.exe
-            if not shutil.which("hdiffz.exe") and not os.path.exists("hdiffz.exe"):
+            hdiffz_path = self.get_exe_path("hdiffz.exe")
+            if not hdiffz_path:
                 raise Exception("تعذر العثور على hdiffz.exe. يرجى وضعه في نفس المجلد أو في PATH.")
 
             in_path = self.in_dir.get()
             out_path = self.out_dir.get()
             os.makedirs(out_path, exist_ok=True)
 
-            files = sorted([f for f in os.listdir(in_path) if f.lower().endswith('.bak')], 
+            ext = self.file_ext_var.get().lower()
+            if not ext.startswith('.'): ext = '.' + ext
+            
+            try:
+                max_size_mb = float(self.max_size_var.get())
+            except:
+                max_size_mb = 5.0
+            max_size_bytes = max_size_mb * 1024 * 1024
+
+            files = sorted([f for f in os.listdir(in_path) if f.lower().endswith(ext)], 
                            key=lambda x: os.path.getmtime(os.path.join(in_path, x)))
             
             if not files:
-                self.root.after(0, lambda: messagebox.showinfo("تنبيه", "لا توجد ملفات .bak"))
+                self.root.after(0, lambda: messagebox.showinfo("تنبيه", f"لا توجد ملفات {ext}"))
                 return
 
             total_files = len(files)
             ref_index = 1
             current_ref_file = os.path.join(in_path, files[0])
             
-            # Initial Reference
+            # Resume logic: Check for existing files in out_path
+            start_index = 0
             ref_name = f"ref{ref_index:03d}"
-            ref_bak_out = os.path.join(out_path, f"{ref_name}.bak")
-            
-            self.status_var.set(f"نسخ المرجع الأول: {files[0]}")
-            shutil.copy2(current_ref_file, ref_bak_out)
-            
-            if self.compress_refs.get():
-                self.status_var.set(f"ضغط المرجع {ref_name} إلى ZIP")
-                zip_path = os.path.join(out_path, f"{ref_name}.zip")
-                with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                    zf.write(ref_bak_out, os.path.basename(ref_bak_out))
-                os.remove(ref_bak_out)
-            
-            # For chaining hdiff references
-            last_ref_bak = current_ref_file 
+            ref_bak_out = os.path.join(out_path, f"{ref_name}{ext}")
+            zip_path = os.path.join(out_path, f"{ref_name}.zip")
 
-            for i, filename in enumerate(files[1:], 1):
+            if os.path.exists(zip_path) or os.path.exists(ref_bak_out):
+                self.root.after(0, lambda: self.status_var.set("فحص الملفات المضغوطة سابقاً..."))
+                start_index = 1
+                for i, filename in enumerate(files[1:], 1):
+                    patch_name = f"ref{ref_index:03d}-{filename}.hdiff"
+                    patch_path = os.path.join(out_path, patch_name)
+                    
+                    if os.path.exists(patch_path):
+                        start_index = i + 1
+                        # If the patch size was large, it triggered a new reference in the previous run
+                        if os.path.getsize(patch_path) >= max_size_bytes:
+                            ref_index += 1
+                            current_ref_file = os.path.join(in_path, filename)
+                    else:
+                        break
+            
+            if start_index == 0:
+                # Initial Reference (First run)
+                self.root.after(0, lambda: self.status_var.set(f"نسخ المرجع الأول: {files[0]}"))
+                shutil.copy2(current_ref_file, ref_bak_out)
+                
+                if self.compress_refs.get():
+                    self.root.after(0, lambda: self.status_var.set(f"ضغط المرجع {ref_name} إلى ZIP"))
+                    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                        zf.write(ref_bak_out, os.path.basename(ref_bak_out))
+                    os.remove(ref_bak_out)
+                start_index = 1
+            
+            for i, filename in enumerate(files[start_index:], start_index):
                 if self.stop_requested: break
                 
-                self.progress_var.set((i / total_files) * 100)
+                self.root.after(0, lambda val=(i / total_files) * 100: self.progress_var.set(val))
                 current_file = os.path.join(in_path, filename)
                 patch_name = f"ref{ref_index:03d}-{filename}.hdiff"
                 patch_path = os.path.join(out_path, patch_name)
                 
-                self.status_var.set(f"ضغط: {filename}")
+                self.root.after(0, lambda fn=filename: self.status_var.set(f"ضغط: {fn}"))
                 
                 # hdiffz -c-lzma2 -m-1 old new patch
-                cmd = ["hdiffz.exe", "-c-lzma2", "-m-1", "-d", current_ref_file, current_file, patch_path]
-                subprocess.run(cmd, check=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                cmd = [hdiffz_path, "-c-lzma2", "-m-1", "-d", current_ref_file, current_file, patch_path]
+                subprocess.run(cmd, check=True, creationflags=0x08000000 if os.name == 'nt' else 0)
                 
                 # Check size
-                if os.path.getsize(patch_path) >= 5 * 1024 * 1024:
+                if os.path.getsize(patch_path) >= max_size_bytes:
                     # New reference needed
                     old_ref_index = ref_index
                     ref_index += 1
                     new_ref_name = f"ref{ref_index:03d}"
-                    self.status_var.set(f"مرجع جديد: {new_ref_name}")
-                    
-                    new_ref_bak_out = os.path.join(out_path, f"{new_ref_name}.bak")
-                    shutil.copy2(current_file, new_ref_bak_out)
+                    self.root.after(0, lambda nrn=new_ref_name: self.status_var.set(f"مرجع جديد: {nrn}"))
                     
                     if self.compress_refs.get():
                         # Compress ref relative to previous ref
                         ref_patch_name = f"ref{old_ref_index:03d}-{new_ref_name}.hdiff"
                         ref_patch_path = os.path.join(out_path, ref_patch_name)
-                        cmd_ref = ["hdiffz.exe", "-c-lzma2", "-m-1", "-d", current_ref_file, current_file, ref_patch_path]
-                        subprocess.run(cmd_ref, check=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-                        os.remove(new_ref_bak_out)
+                        cmd_ref = [hdiffz_path, "-c-lzma2", "-m-1", "-d", current_ref_file, current_file, ref_patch_path]
+                        subprocess.run(cmd_ref, check=True, creationflags=0x08000000 if os.name == 'nt' else 0)
+                    else:
+                        new_ref_bak_out = os.path.join(out_path, f"{new_ref_name}{ext}")
+                        shutil.copy2(current_file, new_ref_bak_out)
                     
                     # Update current ref
                     current_ref_file = current_file
-                    # We might want to keep the current patch or delete it? 
-                    # Usually, if we just became a ref, we don't need the patch against the old ref for THIS file.
-                    # But the requirement says "if we reached 5mb last file becomes reference".
-                    # Let's keep the patch anyway as it's already generated, or delete it to save space?
-                    # The user says "الملفات الناتجة ستكون على شكلين... المرجعية... والمولدة ب hdiffz"
-                    # If it's a reference, it's already stored.
                 
-            self.status_var.set("اكتمل العمل" if not self.stop_requested else "تم الإيقاف")
-            self.progress_var.set(100)
+            self.root.after(0, lambda: self.status_var.set("اكتمل العمل" if not self.stop_requested else "تم الإيقاف"))
+            self.root.after(0, lambda: self.progress_var.set(100))
             
         except Exception as e:
-            self.root.after(0, lambda: messagebox.showerror("خطأ", str(e)))
-            self.status_var.set("فشل العملية")
+            self.root.after(0, lambda msg=str(e): messagebox.showerror("خطأ", msg))
+            self.root.after(0, lambda: self.status_var.set("فشل العملية"))
         finally:
-            self.start_btn.config(state='normal')
-            self.stop_btn.config(state='disabled')
+            self.root.after(0, lambda: self.start_btn.config(state='normal'))
+            self.root.after(0, lambda: self.stop_btn.config(state='disabled'))
 
     def start_decompression(self):
         if not self.patch_file.get() or not self.dec_out_dir.get():
@@ -247,9 +302,12 @@ class BakCompressorApp:
 
     def decompress_worker(self):
         temp_files = []
+        import tempfile
+        temp_dir = tempfile.gettempdir()
         try:
             # Check for hpatchz.exe
-            if not shutil.which("hpatchz.exe") and not os.path.exists("hpatchz.exe"):
+            hpatchz_path = self.get_exe_path("hpatchz.exe")
+            if not hpatchz_path:
                 raise Exception("تعذر العثور على hpatchz.exe. يرجى وضعه في نفس المجلد أو في PATH.")
 
             patch_path = self.patch_file.get()
@@ -257,36 +315,41 @@ class BakCompressorApp:
             out_dir = self.dec_out_dir.get()
             os.makedirs(out_dir, exist_ok=True)
             
-            self.dec_status_var.set("تجهيز الملف المرجعي...")
+            self.root.after(0, lambda: self.dec_status_var.set("تجهيز الملف المرجعي..."))
             
-            actual_ref_bak = self.ensure_bak_ref(ref_path, temp_files)
+            actual_ref_bak = self.ensure_bak_ref(ref_path, temp_files, temp_dir, hpatchz_path)
             
             if not actual_ref_bak:
                 raise Exception("تعذر العثور على المرجع أو فك ضغطه")
 
             patch_filename = os.path.basename(patch_path)
             # if it's refXXX-filename.bak.hdiff
-            target_filename = patch_filename.split('-', 1)[1].replace('.hdiff', '')
+            if '-' in patch_filename:
+                target_filename = patch_filename.split('-', 1)[1].replace('.hdiff', '')
+            else:
+                target_filename = patch_filename + ".dec"
+                
             out_file = os.path.join(out_dir, target_filename)
 
-            self.dec_status_var.set(f"فك ضغط: {target_filename}")
-            cmd = ["hpatchz.exe", actual_ref_bak, patch_path, out_file]
-            subprocess.run(cmd, check=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            self.root.after(0, lambda tf=target_filename: self.dec_status_var.set(f"فك ضغط: {tf}"))
+            cmd = [hpatchz_path, actual_ref_bak, patch_path, out_file]
+            # Use 0x08000000 for CREATE_NO_WINDOW on Windows
+            subprocess.run(cmd, check=True, creationflags=0x08000000 if os.name == 'nt' else 0)
 
-            self.dec_status_var.set("اكتمل فك الضغط")
-            self.dec_progress_var.set(100)
+            self.root.after(0, lambda: self.dec_status_var.set("اكتمل فك الضغط"))
+            self.root.after(0, lambda: self.dec_progress_var.set(100))
             
         except Exception as e:
-            self.root.after(0, lambda: messagebox.showerror("خطأ", str(e)))
-            self.dec_status_var.set("فشل العملية")
+            self.root.after(0, lambda msg=str(e): messagebox.showerror("خطأ", msg))
+            self.root.after(0, lambda: self.dec_status_var.set("فشل العملية"))
         finally:
             for f in temp_files:
                 if os.path.exists(f):
                     try: os.remove(f)
                     except: pass
-            self.dec_start_btn.config(state='normal')
+            self.root.after(0, lambda: self.dec_start_btn.config(state='normal'))
 
-    def ensure_bak_ref(self, ref_path, temp_list):
+    def ensure_bak_ref(self, ref_path, temp_list, temp_dir, hpatchz_path):
         if not ref_path or not os.path.exists(ref_path):
             return None
         
@@ -294,18 +357,18 @@ class BakCompressorApp:
             return ref_path
         
         if ref_path.lower().endswith('.zip'):
-            self.dec_status_var.set(f"استخراج {os.path.basename(ref_path)}...")
+            self.root.after(0, lambda bn=os.path.basename(ref_path): self.dec_status_var.set(f"استخراج {bn}..."))
             with zipfile.ZipFile(ref_path, 'r') as zf:
-                # Extract to same dir or temp
                 name = zf.namelist()[0]
-                zf.extract(name, os.path.dirname(ref_path))
-                extracted = os.path.join(os.path.dirname(ref_path), name)
+                # Extract to system temp dir
+                zf.extract(name, temp_dir)
+                extracted = os.path.join(temp_dir, name)
                 temp_list.append(extracted)
                 return extracted
 
         if ref_path.lower().endswith('.hdiff'):
             # Chained reference: ref001-ref002.hdiff
-            self.dec_status_var.set(f"فك سلسلة المراجع: {os.path.basename(ref_path)}")
+            self.root.after(0, lambda bn=os.path.basename(ref_path): self.dec_status_var.set(f"فك سلسلة المراجع: {bn}"))
             filename = os.path.basename(ref_path)
             # ref001-ref002.hdiff -> needs ref001
             parent_ref_name = filename.split('-')[0]
@@ -316,8 +379,8 @@ class BakCompressorApp:
                 p = os.path.join(dir_path, f"{parent_ref_name}{ext}")
                 # if it's .hdiff, it might be ref000-ref001.hdiff
                 if not os.path.exists(p) and ext == '.hdiff':
-                    # Search for any file starting with ref(X-1)-refX.hdiff
-                    matches = [f for f in os.listdir(dir_path) if f.startswith(parent_ref_name) and f.endswith('.hdiff') and '-' in f]
+                    # Search for any file ending with -ref001.hdiff
+                    matches = [f for f in os.listdir(dir_path) if f.endswith(f"-{parent_ref_name}.hdiff")]
                     if matches: p = os.path.join(dir_path, matches[0])
                 
                 if os.path.exists(p):
@@ -327,16 +390,15 @@ class BakCompressorApp:
             if not parent_ref_path:
                 raise Exception(f"تعذر العثور على المرجع الأب لـ {parent_ref_name}")
             
-            parent_bak = self.ensure_bak_ref(parent_ref_path, temp_list)
+            parent_bak = self.ensure_bak_ref(parent_ref_path, temp_list, temp_dir, hpatchz_path)
             
             # Now patch parent_bak with current hdiff to get this ref's bak
-            # ref001-ref002.hdiff -> ref002.bak
             this_ref_name = filename.split('-')[1].replace('.hdiff', '')
             if not this_ref_name.endswith('.bak'): this_ref_name += '.bak'
             
-            this_ref_bak = os.path.join(dir_path, this_ref_name)
-            cmd = ["hpatchz.exe", parent_bak, ref_path, this_ref_bak]
-            subprocess.run(cmd, check=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            this_ref_bak = os.path.join(temp_dir, this_ref_name)
+            cmd = [hpatchz_path, parent_bak, ref_path, this_ref_bak]
+            subprocess.run(cmd, check=True, creationflags=0x08000000 if os.name == 'nt' else 0)
             temp_list.append(this_ref_bak)
             return this_ref_bak
 
