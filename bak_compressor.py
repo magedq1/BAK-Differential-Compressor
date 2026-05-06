@@ -130,18 +130,20 @@ class BakCompressorApp:
             if filename.startswith("ref"):
                 ref_part = filename.split('-')[0] # e.g. ref001
                 dir_path = os.path.dirname(os.path.abspath(path))
+                ref_dir = os.path.join(dir_path, ".ref")
                 
                 # Check for ref001.bak, ref001.zip, or any hdiff that produces ref001
                 # like ref000-ref001.hdiff
                 possible_patterns = [
-                    f"{ref_part}.bak",
-                    f"{ref_part}.zip",
+                    os.path.join(ref_dir, f"{ref_part}.bak"),
+                    os.path.join(ref_dir, f"{ref_part}.zip"),
+                    os.path.join(dir_path, f"{ref_part}.bak"),
+                    os.path.join(dir_path, f"{ref_part}.zip"),
                 ]
                 
                 found = False
                 # First check direct bak/zip
-                for pr in possible_patterns:
-                    p = os.path.join(dir_path, pr)
+                for p in possible_patterns:
                     if os.path.exists(p):
                         self.ref_file.set(p)
                         found = True
@@ -149,14 +151,17 @@ class BakCompressorApp:
                 
                 if not found:
                     # Check for chained refs like refXXX-ref001.hdiff
-                    for f in os.listdir(dir_path):
-                        if f.endswith(f"-{ref_part}.hdiff") or (f.startswith(f"{ref_part}-") and f.endswith(".hdiff")):
-                            # If the patch is ref001-file.bak.hdiff, we need something that IS ref001
-                            # So we look for a file that produces ref001 or IS ref001
-                            if f.endswith(f"-{ref_part}.hdiff"):
-                                self.ref_file.set(os.path.join(dir_path, f))
-                                found = True
-                                break
+                    search_dirs = [dir_path]
+                    if os.path.exists(ref_dir): search_dirs.append(ref_dir)
+                    
+                    for sd in search_dirs:
+                        for f in os.listdir(sd):
+                            if f.endswith(f"-{ref_part}.hdiff") or (f.startswith(f"{ref_part}-") and f.endswith(".hdiff")):
+                                if f.endswith(f"-{ref_part}.hdiff"):
+                                    self.ref_file.set(os.path.join(sd, f))
+                                    found = True
+                                    break
+                        if found: break
 
     def stop_process(self):
         self.stop_requested = True
@@ -191,7 +196,9 @@ class BakCompressorApp:
 
             in_path = self.in_dir.get()
             out_path = self.out_dir.get()
+            ref_path = os.path.join(out_path, ".ref")
             os.makedirs(out_path, exist_ok=True)
+            os.makedirs(ref_path, exist_ok=True)
 
             ext = self.file_ext_var.get().lower()
             if not ext.startswith('.'): ext = '.' + ext
@@ -213,11 +220,11 @@ class BakCompressorApp:
             ref_index = 1
             current_ref_file = os.path.join(in_path, files[0])
             
-            # Resume logic: Check for existing files in out_path
+            # Resume logic: Check for existing files in out_path/.ref
             start_index = 0
             ref_name = f"ref{ref_index:03d}"
-            ref_bak_out = os.path.join(out_path, f"{ref_name}{ext}")
-            zip_path = os.path.join(out_path, f"{ref_name}.zip")
+            ref_bak_out = os.path.join(ref_path, f"{ref_name}{ext}")
+            zip_path = os.path.join(ref_path, f"{ref_name}.zip")
 
             if os.path.exists(zip_path) or os.path.exists(ref_bak_out):
                 self.root.after(0, lambda: self.status_var.set("فحص الملفات المضغوطة سابقاً..."))
@@ -237,11 +244,17 @@ class BakCompressorApp:
             
             if start_index == 0:
                 # Initial Reference (First run)
-                self.root.after(0, lambda: self.status_var.set(f"نسخ المرجع الأول: {files[0]}"))
+                self.root.after(0, lambda fn=files[0]: self.status_var.set(f"نسخ المرجع الأول: {fn}"))
                 shutil.copy2(current_ref_file, ref_bak_out)
                 
+                # Create original-name patch for user identification
+                # This is a self-patch to keep the original name visible
+                identity_patch = os.path.join(out_path, f"{ref_name}-{files[0]}.hdiff")
+                subprocess.run([hdiffz_path, "-c-lzma2", "-m-1", "-d", current_ref_file, current_ref_file, identity_patch], 
+                               check=True, creationflags=0x08000000 if os.name == 'nt' else 0)
+
                 if self.compress_refs.get():
-                    self.root.after(0, lambda: self.status_var.set(f"ضغط المرجع {ref_name} إلى ZIP"))
+                    self.root.after(0, lambda rn=ref_name: self.status_var.set(f"ضغط المرجع {rn} إلى ZIP"))
                     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
                         zf.write(ref_bak_out, os.path.basename(ref_bak_out))
                     os.remove(ref_bak_out)
@@ -269,14 +282,19 @@ class BakCompressorApp:
                     new_ref_name = f"ref{ref_index:03d}"
                     self.root.after(0, lambda nrn=new_ref_name: self.status_var.set(f"مرجع جديد: {nrn}"))
                     
+                    # Create identity patch for the new reference
+                    new_identity_patch = os.path.join(out_path, f"{new_ref_name}-{filename}.hdiff")
+                    subprocess.run([hdiffz_path, "-c-lzma2", "-m-1", "-d", current_file, current_file, new_identity_patch], 
+                                   check=True, creationflags=0x08000000 if os.name == 'nt' else 0)
+
                     if self.compress_refs.get():
                         # Compress ref relative to previous ref
                         ref_patch_name = f"ref{old_ref_index:03d}-{new_ref_name}.hdiff"
-                        ref_patch_path = os.path.join(out_path, ref_patch_name)
+                        ref_patch_path = os.path.join(ref_path, ref_patch_name)
                         cmd_ref = [hdiffz_path, "-c-lzma2", "-m-1", "-d", current_ref_file, current_file, ref_patch_path]
                         subprocess.run(cmd_ref, check=True, creationflags=0x08000000 if os.name == 'nt' else 0)
                     else:
-                        new_ref_bak_out = os.path.join(out_path, f"{new_ref_name}{ext}")
+                        new_ref_bak_out = os.path.join(ref_path, f"{new_ref_name}{ext}")
                         shutil.copy2(current_file, new_ref_bak_out)
                     
                     # Update current ref
